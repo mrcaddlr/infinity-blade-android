@@ -1,0 +1,84 @@
+name: Inspect Infinity Blade archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_url:
+        description: Google Drive share link for the Infinity Blade PC archive
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: infinity-blade-archive-inspection
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    name: Download and inspect archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Prepare tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full unzip file
+          python -m pip install --disable-pip-version-check gdown
+
+      - name: Download from Google Drive
+        env:
+          DRIVE_URL: ${{ inputs.drive_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p inspection
+          gdown --fuzzy --continue "$DRIVE_URL" -O inspection/source-archive
+          test -s inspection/source-archive
+          printf 'Downloaded bytes: '
+          stat -c '%s' inspection/source-archive
+          file inspection/source-archive | tee inspection/file-type.txt
+          sha256sum inspection/source-archive | tee inspection/sha256.txt
+
+      - name: Inspect archive without publishing its contents
+        run: |
+          set -euo pipefail
+          archive="inspection/source-archive"
+          description="$(file -b "$archive")"
+          case "$description" in
+            *7-zip*|*7z*)
+              7z l -slt "$archive" > inspection/archive-listing.txt
+              ;;
+            *Zip*|*zip*)
+              unzip -Z -v "$archive" > inspection/archive-listing.txt
+              ;;
+            *RAR*|*rar*)
+              7z l -slt "$archive" > inspection/archive-listing.txt
+              ;;
+            *tar*|*gzip*|*XZ*)
+              7z l -slt "$archive" > inspection/archive-listing.txt
+              ;;
+            *)
+              echo "Unsupported or unrecognized archive format: $description" | tee inspection/archive-listing.txt
+              ;;
+          esac
+          {
+            echo "# Infinity Blade archive inspection"
+            echo
+            echo "- Detected type: $description"
+            echo "- Size (bytes): $(stat -c '%s' "$archive")"
+            echo "- SHA-256: $(cut -d ' ' -f 1 inspection/sha256.txt)"
+            echo
+            echo "The archive itself is not included in this artifact."
+            echo "See archive-listing.txt for its file inventory."
+          } > inspection/REPORT.md
+          rm -f "$archive"
+
+      - name: Upload inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: infinity-blade-archive-inspection
+          path: inspection/
+          if-no-files-found: error
+          retention-days: 7
