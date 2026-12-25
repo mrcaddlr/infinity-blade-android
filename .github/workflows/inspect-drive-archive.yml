@@ -25,7 +25,7 @@ jobs:
       - name: Prepare tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y 7zip unzip file
+          sudo apt-get install -y 7zip unzip file binutils
           python -m pip install --disable-pip-version-check gdown
 
       - name: Resolve Google Drive file ID
@@ -73,44 +73,103 @@ jobs:
           file inspection/source-archive | tee inspection/file-type.txt
           sha256sum inspection/source-archive | tee inspection/sha256.txt
 
-      - name: Inspect archive without publishing its contents
+      - name: Inspect archive structure and technical metadata
         run: |
           set -euo pipefail
-          archive="inspection/source-archive"
-          description="$(file -b "$archive")"
-          case "$description" in
-            *7-zip*|*7z*)
-              7z l -slt "$archive" > inspection/archive-listing.txt
-              ;;
-            *Zip*|*zip*)
-              unzip -Z -v "$archive" > inspection/archive-listing.txt
-              ;;
-            *RAR*|*rar*)
-              7z l -slt "$archive" > inspection/archive-listing.txt
-              ;;
-            *tar*|*gzip*|*XZ*)
-              7z l -slt "$archive" > inspection/archive-listing.txt
-              ;;
-            *)
-              echo "Unsupported or unrecognized archive format: $description" | tee inspection/archive-listing.txt
-              ;;
-          esac
-          {
-            echo "# Infinity Blade archive inspection"
-            echo
-            echo "- Detected type: $description"
-            echo "- Size (bytes): $(stat -c '%s' "$archive")"
-            echo "- SHA-256: $(cut -d ' ' -f 1 inspection/sha256.txt)"
-            echo
-            echo "The archive itself is not included in this artifact."
-            echo "See archive-listing.txt for its file inventory."
-          } > inspection/REPORT.md
-          rm -f "$archive"
+          python - <<'PY'
+          import csv
+          import os
+          import re
+          import shutil
+          import subprocess
+          import zipfile
+          from collections import Counter
+
+          archive = "inspection/source-archive"
+          out = "inspection"
+          os.makedirs(f"{out}/config-snapshot", exist_ok=True)
+          os.makedirs(f"{out}/binary-metadata", exist_ok=True)
+
+          if not zipfile.is_zipfile(archive):
+              raise SystemExit("Deep inspection currently supports ZIP archives only.")
+
+          with zipfile.ZipFile(archive) as zf:
+              infos = [i for i in zf.infolist() if not i.is_dir()]
+              ext_counts = Counter(os.path.splitext(i.filename)[1].lower() or "[no extension]" for i in infos)
+              with open(f"{out}/inventory.csv", "w", newline="", encoding="utf-8") as fp:
+                  writer = csv.writer(fp)
+                  writer.writerow(["path", "size_bytes", "extension"])
+                  for i in infos:
+                      writer.writerow([i.filename, i.file_size, os.path.splitext(i.filename)[1].lower()])
+
+              # Config files are small technical metadata, not game asset packages.
+              ini_files = [i for i in infos if i.filename.lower().endswith(".ini")]
+              for info in ini_files:
+                  target = os.path.join(f"{out}/config-snapshot", info.filename.replace("/", "__"))
+                  with zf.open(info) as src, open(target, "wb") as dst:
+                      shutil.copyfileobj(src, dst)
+
+              # Read only the package headers; do not extract or redistribute cooked assets.
+              with open(f"{out}/package-headers.csv", "w", newline="", encoding="utf-8") as fp:
+                  writer = csv.writer(fp)
+                  writer.writerow(["path", "size_bytes", "magic_hex", "magic_valid_unreal", "file_version", "licensee_version", "first_32_bytes"])
+                  packages = [i for i in infos if i.filename.lower().endswith(".upk")]
+                  for info in packages:
+                      with zf.open(info) as src:
+                          head = src.read(32)
+                      magic = head[:4]
+                      valid = magic == bytes.fromhex("c1832a9e")
+                      file_version = int.from_bytes(head[4:6], "little") if len(head) >= 6 else ""
+                      licensee_version = int.from_bytes(head[6:8], "little") if len(head) >= 8 else ""
+                      writer.writerow([info.filename, info.file_size, magic.hex(), valid, file_version, licensee_version, head.hex()])
+
+              # Inspect PE metadata only. No executable is extracted or run.
+              binaries = [i for i in infos if os.path.basename(i.filename).lower().endswith((".exe", ".dll"))]
+              with open(f"{out}/binary-metadata/pe-report.txt", "w", encoding="utf-8") as report:
+                  for info in binaries:
+                      report.write(f"## {info.filename}\n")
+                      report.write(f"Archive size: {info.file_size} bytes\n")
+                      report.write(f"File identification: {subprocess.run(['file', '-b', '-'], input=zf.read(info), capture_output=True, check=True).stdout.decode(errors='replace').strip()}\n")
+                      tmp = f"/tmp/{os.path.basename(info.filename)}"
+                      with open(tmp, "wb") as target:
+                          target.write(zf.read(info))
+                      proc = subprocess.run(["objdump", "-f", "-p", tmp], capture_output=True, text=True)
+                      report.write(proc.stdout[:16000] if proc.returncode == 0 else proc.stderr)
+                      report.write("\n\n")
+                      os.remove(tmp)
+
+              summary = [
+                  "# Infinity Blade deep inspection",
+                  "",
+                  f"- Files: {len(infos)}",
+                  f"- Unreal package files (.upk): {ext_counts.get('.upk', 0)}",
+                  f"- Configuration files (.ini): {len(ini_files)}",
+                  f"- Windows executables and libraries: {len(binaries)}",
+                  "",
+                  "## File type counts",
+                  "",
+              ]
+              summary.extend(f"- {ext}: {count}" for ext, count in sorted(ext_counts.items()))
+              summary += [
+                  "",
+                  "## Important interpretation",
+                  "",
+                  "- Only configuration files and executable/package metadata are included in this artifact.",
+                  "- Cooked game assets and executable files are not extracted into the artifact.",
+                  "- PE metadata is inspected statically; no game executable is run.",
+                  "- Unreal package header versions are reported in package-headers.csv when the expected package magic is present.",
+                  "",
+                  "See inventory.csv, package-headers.csv, binary-metadata/pe-report.txt, and config-snapshot/.",
+              ]
+              with open(f"{out}/DEEP-REPORT.md", "w", encoding="utf-8") as fp:
+                  fp.write("\n".join(summary) + "\n")
+          PY
+          rm -f inspection/source-archive
 
       - name: Upload inspection report
         uses: actions/upload-artifact@v4
         with:
-          name: infinity-blade-archive-inspection
+          name: infinity-blade-deep-inspection
           path: inspection/
           if-no-files-found: error
           retention-days: 7
