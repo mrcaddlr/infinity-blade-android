@@ -17,3 +17,14 @@ The Drive file must be shared as **Anyone with the link**. Very large files may 
 ## Scope
 
 This workflow is only an archive-inspection bridge. The intended Android porting/build workflow remains on-device. It does not claim that a Windows executable can be directly recompiled for Android.
+
+
+## Porting assessment
+
+The current archive inventory and the next technical decision gate are documented in
+[docs/PORTING_ASSESSMENT.md](docs/PORTING_ASSESSMENT.md).
+
+The inspection workflow now has a deeper mode that reports configuration files, Unreal
+package-header versions, and Windows executable architecture without publishing the
+game's cooked asset packages or running its executables. See the
+[`Inspect Infinity Blade archive` workflow](.github/workflows/inspect-drive-archive.yml).
