@@ -25,16 +25,48 @@ jobs:
       - name: Prepare tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full unzip file
+          sudo apt-get install -y 7zip unzip file
           python -m pip install --disable-pip-version-check gdown
 
-      - name: Download from Google Drive
+      - name: Resolve Google Drive file ID
+        id: drive
         env:
           DRIVE_URL: ${{ inputs.drive_url }}
         run: |
           set -euo pipefail
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import re
+          from urllib.parse import urlparse, parse_qs
+
+          raw = os.environ["DRIVE_URL"].strip()
+          parsed = urlparse(raw)
+          if parsed.scheme != "https" or parsed.netloc.lower() not in {"drive.google.com", "docs.google.com"}:
+              raise SystemExit("Please provide a Google Drive share URL.")
+
+          candidates = []
+          match = re.search(r"/file/d/([A-Za-z0-9_-]+)", parsed.path)
+          if match:
+              candidates.append(match.group(1))
+          candidates.extend(parse_qs(parsed.query).get("id", []))
+
+          if len(set(candidates)) != 1:
+              raise SystemExit("Could not identify exactly one Google Drive file ID from the supplied link.")
+
+          file_id = candidates[0]
+          if not re.fullmatch(r"[A-Za-z0-9_-]{10,}", file_id):
+              raise SystemExit("The Google Drive file ID has an unexpected format.")
+
+          print(f"file_id={file_id}")
+          PY
+
+      - name: Download from Google Drive
+        env:
+          DRIVE_FILE_ID: ${{ steps.drive.outputs.file_id }}
+        run: |
+          set -euo pipefail
           mkdir -p inspection
-          gdown --fuzzy --continue "$DRIVE_URL" -O inspection/source-archive
+          gdown --continue "$DRIVE_FILE_ID" -O inspection/source-archive
           test -s inspection/source-archive
           printf 'Downloaded bytes: '
           stat -c '%s' inspection/source-archive
